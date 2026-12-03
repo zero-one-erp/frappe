@@ -2,14 +2,15 @@
 # License: MIT. See LICENSE
 
 import time
+from unittest.mock import patch
 
 from werkzeug.wrappers import Response
 
 import frappe
 import frappe.rate_limiter
-from frappe.rate_limiter import RateLimiter
+from frappe.rate_limiter import RateLimiter, rate_limit
 from frappe.tests import IntegrationTestCase
-from frappe.utils import cint
+from frappe.utils import cint, set_request
 
 
 class TestRateLimiter(IntegrationTestCase):
@@ -117,3 +118,87 @@ class TestRateLimiter(IntegrationTestCase):
 		time.sleep(1.1)
 		self.assertFalse(frappe.cache.exists(limiter.key, shared=True))
 		frappe.cache.delete(limiter.key)
+
+	def test_update_keeps_a_window_when_the_counter_expired(self):
+		limiter = RateLimiter(1, 86400)
+		self.addCleanup(frappe.cache.delete, limiter.key)
+		# the window ends while the request runs
+		frappe.cache.delete(limiter.key)
+		limiter.update()
+
+		self.assertGreater(frappe.cache.ttl(limiter.key), 0)
+
+	def test_counter_without_expiry_gets_one(self):
+		limiter = RateLimiter(1, 86400)
+		self.addCleanup(frappe.cache.delete, limiter.key)
+		frappe.cache.persist(limiter.key)
+		limiter.update()
+
+		self.assertGreater(frappe.cache.ttl(limiter.key), 0)
+
+
+@rate_limit(limit=2, seconds=60)
+def _limited():
+	return "ok"
+
+
+@rate_limit(limit=1, seconds=1)
+def _limited_briefly():
+	return "ok"
+
+
+class TestRateLimitDecorator(IntegrationTestCase):
+	def setUp(self):
+		request, request_ip = (
+			getattr(frappe.local, "request", None),
+			getattr(frappe.local, "request_ip", None),
+		)
+		self.addCleanup(setattr, frappe.local, "request", request)
+		self.addCleanup(setattr, frappe.local, "request_ip", request_ip)
+		self.addCleanup(frappe.form_dict.pop, "cmd", None)
+		self.addCleanup(frappe.cache.delete_keys, "rl:")
+		frappe.cache.delete_keys("rl:")
+
+		set_request(method="GET", path="/api/method/ping")
+		frappe.local.request_ip = "127.0.0.1"
+		frappe.form_dict.cmd = "ping"
+
+	def get_counter(self):
+		(key,) = frappe.cache.get_keys("rl:")
+		return key
+
+	def test_limit_within_window(self):
+		self.assertEqual(_limited(), "ok")
+		self.assertEqual(_limited(), "ok")
+		self.assertRaises(frappe.RateLimitExceededError, _limited)
+
+		ttl = frappe.cache.ttl(self.get_counter())
+		self.assertTrue(0 < ttl <= 60)
+
+	def test_counter_expiring_between_commands_keeps_a_window(self):
+		_limited()
+		key = self.get_counter()
+		execute_command = frappe.cache.execute_command
+		commands = []
+
+		def expire_before_second_command(*args, **options):
+			# the window ends after the limiter's first command on the counter, before its next one
+			if key in args:
+				commands.append(args[0])
+				if len(commands) == 2:
+					execute_command("DEL", key)
+			return execute_command(*args, **options)
+
+		with patch.object(frappe.cache, "execute_command", expire_before_second_command):
+			_limited()
+
+		self.assertGreater(frappe.cache.ttl(key), 0)
+
+	def test_counter_without_expiry_is_not_refused_forever(self):
+		_limited_briefly()
+		# a counter left above the limit without an expiry
+		frappe.cache.set(self.get_counter(), 5)
+		self.assertRaises(frappe.RateLimitExceededError, _limited_briefly)
+
+		time.sleep(1.1)
+		self.assertEqual(_limited_briefly(), "ok")
