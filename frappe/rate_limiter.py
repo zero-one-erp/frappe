@@ -29,6 +29,25 @@ def respond():
 		return frappe.local.rate_limiter.respond()
 
 
+# Count and set the window in one step. Separate commands leave a gap: a counter that expires
+# between them is created again by INCRBY without an expiry and would refuse every later request.
+# A counter found without an expiry (left by that gap) gets one. SET checks the window first, so a
+# window that is not a positive integer is refused before anything is written, as SETEX refused it.
+INCRBY_WITH_EXPIRY = """
+redis.call("SET", KEYS[1], 0, "EX", ARGV[2], "NX")
+local value = redis.call("INCRBY", KEYS[1], ARGV[1])
+if redis.call("TTL", KEYS[1]) == -1 then
+	redis.call("EXPIRE", KEYS[1], ARGV[2])
+end
+return value
+"""
+
+
+def incrby_with_expiry(key: bytes, amount: int, seconds: int) -> int:
+	"""Increment the counter `key` by `amount`, it expires `seconds` after it was created."""
+	return frappe.cache.eval(INCRBY_WITH_EXPIRY, 1, key, amount, seconds)
+
+
 class RateLimiter:
 	__slots__ = (
 		"counter",
@@ -56,8 +75,7 @@ class RateLimiter:
 		self.counter = cint(frappe.cache.get(self.key))
 		if not self.counter:
 			# This is the first request in this window
-			frappe.cache.incrby(self.key, 0)
-			frappe.cache.expire(self.key, self.window)
+			incrby_with_expiry(self.key, 0, self.window)
 
 		self.remaining = max(self.limit - self.counter, 0)
 		self.reset = self.window - self.spent
@@ -76,7 +94,7 @@ class RateLimiter:
 
 	def update(self):
 		self.record_request_end()
-		frappe.cache.incrby(self.key, self.duration)
+		incrby_with_expiry(self.key, self.duration, self.window)
 
 	def headers(self):
 		self.record_request_end()
@@ -156,11 +174,7 @@ def rate_limit(
 			if not callable(seconds):
 				cache_key += f":{seconds}".encode()
 
-			value = frappe.cache.get(cache_key)
-			if not value:
-				frappe.cache.setex(cache_key, seconds, 0)
-
-			value = frappe.cache.incrby(cache_key, 1)
+			value = incrby_with_expiry(cache_key, 1, seconds)
 			if value > _limit:
 				frappe.throw(
 					_("You hit the rate limit because of too many requests. Please try after sometime."),
