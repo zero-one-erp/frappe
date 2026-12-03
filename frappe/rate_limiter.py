@@ -31,8 +31,10 @@ def respond():
 
 # Count and set the window in one step. Separate commands leave a gap: a counter that expires
 # between them is created again by INCRBY without an expiry and would refuse every later request.
-# A counter found without an expiry (left by that gap) gets one.
+# A counter found without an expiry (left by that gap) gets one. SET checks the window first, so a
+# window that is not a positive integer is refused before anything is written, as SETEX refused it.
 INCRBY_WITH_EXPIRY = """
+redis.call("SET", KEYS[1], 0, "EX", ARGV[2], "NX")
 local value = redis.call("INCRBY", KEYS[1], ARGV[1])
 if redis.call("TTL", KEYS[1]) == -1 then
 	redis.call("EXPIRE", KEYS[1], ARGV[2])

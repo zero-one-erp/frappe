@@ -4,6 +4,7 @@
 import time
 from unittest.mock import patch
 
+from redis.exceptions import DataError, ResponseError
 from werkzeug.wrappers import Response
 
 import frappe
@@ -136,6 +137,17 @@ class TestRateLimiter(IntegrationTestCase):
 
 		self.assertGreater(frappe.cache.ttl(limiter.key), 0)
 
+	def test_window_that_is_not_an_integer_is_refused(self):
+		def fractional_window_counters():
+			return [k for k in frappe.cache.get_keys("rate-limit-counter-") if k.endswith(b".0")]
+
+		self.addCleanup(lambda: frappe.cache.delete_value(fractional_window_counters(), make_keys=False))
+		self.assertRaises(ResponseError, RateLimiter, 1, 1.5)
+		self.assertEqual(fractional_window_counters(), [])
+
+	def test_negative_window_is_refused(self):
+		self.assertRaises(ResponseError, RateLimiter, 1, -60)
+
 
 @rate_limit(limit=2, seconds=60)
 def _limited():
@@ -149,12 +161,11 @@ def _limited_briefly():
 
 class TestRateLimitDecorator(IntegrationTestCase):
 	def setUp(self):
-		request, request_ip = (
-			getattr(frappe.local, "request", None),
-			getattr(frappe.local, "request_ip", None),
-		)
-		self.addCleanup(setattr, frappe.local, "request", request)
-		self.addCleanup(setattr, frappe.local, "request_ip", request_ip)
+		for attr in ("request", "request_ip"):
+			if hasattr(frappe.local, attr):
+				self.addCleanup(setattr, frappe.local, attr, getattr(frappe.local, attr))
+			else:
+				self.addCleanup(delattr, frappe.local, attr)
 		self.addCleanup(frappe.form_dict.pop, "cmd", None)
 		self.addCleanup(frappe.cache.delete_keys, "rl:")
 		frappe.cache.delete_keys("rl:")
@@ -202,3 +213,30 @@ class TestRateLimitDecorator(IntegrationTestCase):
 
 		time.sleep(1.1)
 		self.assertEqual(_limited_briefly(), "ok")
+
+	def assert_window_refused(self, seconds, error):
+		limited = rate_limit(limit=1, seconds=seconds)(lambda: "ok")
+		self.assertRaises(error, limited)
+		self.assertRaises(error, limited)
+		self.assertEqual(frappe.cache.get_keys("rl:"), [])
+
+	def test_zero_window_is_refused(self):
+		self.assert_window_refused(0, ResponseError)
+
+	def test_negative_window_is_refused(self):
+		self.assert_window_refused(-1, ResponseError)
+
+	def test_fractional_window_is_refused(self):
+		self.assert_window_refused(1.5, ResponseError)
+
+	def test_window_that_is_not_a_number_is_refused(self):
+		self.assert_window_refused("a minute", ResponseError)
+
+	def test_missing_window_is_refused(self):
+		self.assert_window_refused(None, DataError)
+
+	def test_window_given_as_digits_is_counted(self):
+		limited = rate_limit(limit=1, seconds="60")(lambda: "ok")
+		self.assertEqual(limited(), "ok")
+		self.assertRaises(frappe.RateLimitExceededError, limited)
+		self.assertTrue(0 < frappe.cache.ttl(self.get_counter()) <= 60)
